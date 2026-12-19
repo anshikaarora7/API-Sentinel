@@ -1,50 +1,116 @@
+"""PostgreSQL connection pooling and transaction management using Psycopg 3."""
+from contextlib import contextmanager
 import os
-from datetime import datetime, timezone
 from pathlib import Path
-from sqlalchemy import create_engine, String, Integer, Float, Boolean, JSON, DateTime, select
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from typing import Any, Iterator
 
-path = Path(os.getenv("SENTINEL_DB_PATH", "data/sentinel.db")).resolve()
-path.parent.mkdir(parents=True, exist_ok=True)
-engine = create_engine(f"sqlite:///{path.as_posix()}", connect_args={"check_same_thread": False})
-Session = sessionmaker(engine, expire_on_commit=False)
+from dotenv import load_dotenv
+import psycopg
+from psycopg.conninfo import make_conninfo
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 
-class Base(DeclarativeBase):
-    pass
+# Load variables from .env if present (existing environment variables take precedence).
+load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 
-class Case(Base):
-    __tablename__ = "cases"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    name: Mapped[str] = mapped_column(String(100))
-    suite: Mapped[str] = mapped_column(String(80), index=True)
-    spec: Mapped[dict] = mapped_column(JSON)
+SCHEMA_PATH = Path(__file__).resolve().parents[1] / "schema.sql"
 
-class Run(Base):
-    __tablename__ = "runs"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    case_id: Mapped[int] = mapped_column(Integer, index=True)
-    name: Mapped[str] = mapped_column(String(100))
-    suite: Mapped[str] = mapped_column(String(80), index=True)
-    method: Mapped[str] = mapped_column(String(10))
-    url: Mapped[str] = mapped_column(String(2048))
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None), index=True)
-    passed: Mapped[bool] = mapped_column(Boolean)
-    status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    latency_ms: Mapped[float] = mapped_column(Float)
-    assertions: Mapped[list] = mapped_column(JSON)
-    error: Mapped[str | None] = mapped_column(String, nullable=True)
+_pool: ConnectionPool | None = None
+_pool_dsn: str | None = None
 
-def init_db():
-    Base.metadata.create_all(engine)
 
-def case_data(row):
-    return {"id": row.id, **row.spec}
+def get_dsn() -> str:
+    """Resolve the PostgreSQL connection string from environment variables."""
+    database_url = os.getenv("DATABASE_URL")
+    if database_url:
+        return database_url
+    host = os.getenv("PGHOST", "127.0.0.1")
+    port = os.getenv("PGPORT", "5432")
+    dbname = os.getenv("PGDATABASE", "api_sentinel")
+    user = os.getenv("PGUSER", "postgres")
+    password = os.getenv("PGPASSWORD", "")
+    kwargs: dict[str, Any] = {"host": host, "port": port, "dbname": dbname, "user": user}
+    if password:
+        kwargs["password"] = password
+    return make_conninfo(**kwargs)
 
-def run_data(row):
-    return {key: getattr(row, key) for key in ("id","case_id","name","suite","method","url","passed","status_code","latency_ms","assertions","error")} | {"created_at": row.created_at.isoformat() + "Z"}
 
-def history(session, limit=500, suite=None):
-    query = select(Run).order_by(Run.id.desc()).limit(limit)
-    if suite:
-        query = query.where(Run.suite == suite)
-    return [run_data(row) for row in session.scalars(query)]
+def get_pool() -> ConnectionPool:
+    """Return the shared Psycopg 3 connection pool, creating it if needed."""
+    global _pool, _pool_dsn
+    dsn = get_dsn()
+    if _pool is not None and _pool_dsn != dsn:
+        close_pool()
+    if _pool is None:
+        min_size = int(os.getenv("DB_POOL_MIN_SIZE", "1"))
+        max_size = int(os.getenv("DB_POOL_MAX_SIZE", "10"))
+        _pool = ConnectionPool(
+            conninfo=dsn,
+            min_size=min_size,
+            max_size=max_size,
+            kwargs={"row_factory": dict_row},
+            open=True,
+        )
+        _pool_dsn = dsn
+    return _pool
+
+
+def close_pool() -> None:
+    """Close the active connection pool and release resources."""
+    global _pool, _pool_dsn
+    if _pool is not None:
+        _pool.close()
+        _pool = None
+        _pool_dsn = None
+
+
+@contextmanager
+def connection() -> Iterator[psycopg.Connection]:
+    """Yield a pooled connection wrapped in a transaction.
+
+    Commits cleanly on exit and rolls back automatically if an exception occurs.
+    """
+    pool = get_pool()
+    with pool.connection() as conn:
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def fetch_all(conn: psycopg.Connection, query: str, params: tuple | dict | None = None) -> list[dict[str, Any]]:
+    """Execute a parameterized SELECT query and return all rows as dicts."""
+    with conn.cursor() as cur:
+        cur.execute(query, params)
+        return list(cur.fetchall())
+
+
+def fetch_one(conn: psycopg.Connection, query: str, params: tuple | dict | None = None) -> dict[str, Any] | None:
+    """Execute a parameterized query and return a single row or None."""
+    with conn.cursor() as cur:
+        cur.execute(query, params)
+        return cur.fetchone()
+
+
+def execute(conn: psycopg.Connection, query: str, params: tuple | dict | None = None) -> int:
+    """Execute a parameterized write statement and return affected row count."""
+    with conn.cursor() as cur:
+        cur.execute(query, params)
+        return cur.rowcount
+
+
+def init_db(schema_path: Path = SCHEMA_PATH) -> None:
+    """Initialize PostgreSQL tables and indexes from schema.sql."""
+    sql = schema_path.read_text(encoding="utf-8")
+    with connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql)
+
+
+def check_health() -> dict[str, Any]:
+    """Verify database connectivity and return server status."""
+    with connection() as conn:
+        row = fetch_one(conn, "SELECT 1 AS ok, current_database() AS database, current_setting('server_version') AS version")
+    return {"connected": bool(row and row["ok"] == 1), "database": row["database"] if row else None, "version": row["version"] if row else None}
